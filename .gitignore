@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Node
+node_modules/
+dist/
+
+# Local data and environment
+*.db
+*.sqlite
+.env
+.env.*
+!.env.example
+
+# OS files
+.DS_Store
