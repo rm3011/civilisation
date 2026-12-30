@@ -1,16 +1,20 @@
-import asyncio,pickle,sqlite3
+import asyncio
 from contextlib import asynccontextmanager
 from typing import Literal
 from fastapi import FastAPI,WebSocket,WebSocketDisconnect,HTTPException,Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel,Field
 import numpy as np
+from dataclasses import asdict
 from sim import World,MAX_WADING_DEPTH
+from actions import build_default_registry
+from persistence import WorldPersistence
+from ai import ProviderManager,PROVIDERS
+from physiology import initialize_physiology
 
 world=World(); running=False; speed=1
-
-def db():
-    c=sqlite3.connect("civilization.db"); c.execute("create table if not exists save(id integer primary key,data blob)"); return c
+world_persistence=WorldPersistence("civilization.db")
+provider_manager=ProviderManager("civilization.db","civilization.key")
 
 async def loop():
     global running
@@ -35,30 +39,83 @@ class Control(BaseModel):
 class WorldAction(BaseModel):
     kind:Literal["clear","drought","storm","flood","wildfire","fire","lightning","extinguish","disease","food","water","forest","human","remove","temperature"]
     x:int=Field(0,ge=0,lt=48); y:int=Field(0,ge=0,lt=32); value:float=Field(24,ge=-10,le=50); id:int=0
+class ProviderConfig(BaseModel):
+    apiKey:str=Field(min_length=1)
+    model:str|None=None
+class AIDecisionRequest(BaseModel):
+    prompt:str=Field(min_length=1,max_length=12000)
+    humanId:int|None=None
 
 @app.post("/api/control")
 async def control(c:Control):
     global running,speed
     running,speed=c.running,c.speed
     return c
+@app.get("/api/providers")
+async def providers():
+    return {"providers":provider_manager.list_status()}
+@app.post("/api/providers/{provider}")
+async def configure_provider(provider:str,config:ProviderConfig):
+    if provider not in PROVIDERS:
+        raise HTTPException(404,"Unknown provider")
+    try:
+        provider_manager.configure(provider,config.apiKey,config.model)
+    except ValueError as error:
+        raise HTTPException(422,str(error))
+    return {"ok":True}
+@app.delete("/api/providers/{provider}")
+async def disconnect_provider(provider:str):
+    if provider not in PROVIDERS:
+        raise HTTPException(404,"Unknown provider")
+    provider_manager.disconnect(provider)
+    return {"ok":True}
+@app.post("/api/ai/decision/{provider}")
+async def ai_decision(provider:str,request:AIDecisionRequest):
+    if provider not in PROVIDERS:
+        raise HTTPException(404,"Unknown provider")
+    try:
+        decision=await provider_manager.decide(provider,request.prompt)
+    except RuntimeError as error:
+        raise HTTPException(502,str(error))
+    human=world.humans.get(request.humanId) if request.humanId is not None else None
+    if human is not None:
+        validation=world.action_registry.validate(world,human,decision.action)
+    else:
+        spec=world.action_registry.get(decision.action)
+        validation=None if spec is not None else type("Validation",(),{"allowed":False,"reason":"Unknown action"})()
+    accepted=validation is None or validation.allowed
+    return {
+        "decision":asdict(decision),
+        "accepted":accepted,
+        "reason":"" if accepted else validation.reason,
+        "fallback":"explore" if not accepted else None,
+    }
 @app.post("/api/world/create")
 async def create(seed:int=1):
     global world,running
     if seed<0: raise HTTPException(422,"Seed must be 0 or more")
     world=World(seed); running=False; return {"ok":True}
 def save():
-    with db() as c: c.execute("replace into save values(1,?)",(pickle.dumps(world),))
+    world_persistence.save_world(world)
     return {"ok":True}
 @app.post("/api/world/save")
 async def save_route(): return save()
 @app.post("/api/world/load")
 async def load():
     global world,running
-    with db() as c: row=c.execute("select data from save where id=1").fetchone()
-    if not row: raise HTTPException(404,"No saved world yet")
-    world=pickle.loads(row[0]); upgrade_world(world); running=False; return {"ok":True}
+    try:
+        loaded,metadata=world_persistence.load_world()
+    except ValueError as error:
+        raise HTTPException(422,str(error))
+    if loaded is None: raise HTTPException(404,"No saved world yet")
+    world=loaded
+    upgrade_world(world)
+    running=False
+    return {"ok":True,"metadata":metadata}
 def upgrade_world(w):
     shape=w.terrain.shape
+    if not hasattr(w,"action_registry"):
+        w.action_registry=build_default_registry()
     if not hasattr(w,"elevation"): w.elevation=np.zeros(shape,dtype=np.float32)
     legacy_water=w.terrain==1
     day=getattr(w,"tick",0)//24
@@ -111,6 +168,7 @@ def upgrade_world(w):
         h.setdefault("direction",(1,0)); h.setdefault("visual","idle"); h.setdefault("food_store",0.0)
         h.setdefault("greed",h["personality"]["greed"])
         h.setdefault("decision","Observing the world."); h.setdefault("partner_id",None)
+        initialize_physiology(h)
         for person_id in list(h["rel"]):
             if int(person_id) not in w.humans: h["rel"].pop(person_id,None)
 @app.post("/api/actions")

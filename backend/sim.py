@@ -1,7 +1,9 @@
 import numpy as np
 from collections import deque
+from actions import ACTS as ACTION_NAMES, build_default_registry
+from physiology import initialize_physiology, update_physiology, apply_injury
 W,H=48,32
-ACTS="eat drink sleep rest explore gather build socialize approach bond reproduce protect escape fight steal".split()
+ACTS=list(ACTION_NAMES)
 TRAITS="strength intelligence resilience fertility longevity metabolism curiosity sociability aggression risk empathy greed".split()
 SIZES=[24,64,32,len(ACTS)]
 MAX_WADING_DEPTH=.04
@@ -33,6 +35,7 @@ class Net:
 class World:
     def __init__(s,seed=1):
         s.seed=seed; r=s.r=np.random.default_rng(seed)
+        s.action_registry=build_default_registry()
         n=r.random((H,W))
         for _ in range(4): n=(n+np.roll(n,1,0)+np.roll(n,-1,0)+np.roll(n,1,1)+np.roll(n,-1,1))/5
         s.elevation=n.astype(np.float32)
@@ -117,6 +120,7 @@ class World:
           direction=(1,0),visual="idle",greed=personality["greed"],food_store=0.0,
           partner_id=None,decision="Observing the world.")
         s.humans[h["id"]]=h
+        initialize_physiology(h)
         s.lineage[h["id"]]=tuple(p["id"] for p in parents)
         return h
     def remember(s,h,text,impact):
@@ -248,6 +252,7 @@ class World:
             if a=="fight":
                 damage=4+8*h["genes"]["strength"]+max(0,h["anger"]-50)*.08
                 o["health"]-=damage; o["fear"]+=25; o["anger"]+=12
+                apply_injury(o,"blunt trauma",min(35,damage*1.5))
                 theirs["trust"]-=30; h["anger"]+=10; R-=.6
                 s.remember(o,f"Attacked by {h['name']}",-.9)
                 h["visual"]=o["visual"]="fighting"
@@ -456,6 +461,9 @@ class World:
             nearby_fire=s.perceived_fire(h["pos"])
             if nearby_fire>.05:
                 h["fear"]=min(100,h["fear"]+8*nearby_fire)
+                if nearby_fire>.45:
+                    apply_injury(h,"burn",min(25,nearby_fire*12))
+            update_physiology(s,h)
             if depth>MAX_WADING_DEPTH:
                 h["fear"]=min(100,h["fear"]+6*depth)
             x=s.state(h); q=h["net"].forward(x)[-1]
@@ -476,8 +484,15 @@ class World:
             bias[13]=max(0,h["anger"]-50)*.08*h["personality"]["aggression"]
             z=(q+bias)/.35; p=np.exp(z-z.max()); p/=p.sum()
             i=int(r.integers(len(ACTS)) if r.random()<.05 else r.choice(len(ACTS),p=p))
-            h["action"]=ACTS[i]; h["decision"]=s.explain(h,ACTS[i]); h["counts"][ACTS[i]]=h["counts"].get(ACTS[i],0)+1
-            R=s.act(h,ACTS[i])
+            selected_action=ACTS[i]
+            validation=s.action_registry.validate(s,h,selected_action)
+            if not validation.allowed:
+                selected_action="explore"
+                h["decision"]=f"Action unavailable: {validation.reason}. Falling back to exploration."
+            else:
+                h["decision"]=s.explain(h,selected_action)
+            h["action"]=selected_action; h["counts"][selected_action]=h["counts"].get(selected_action,0)+1
+            R=s.act(h,selected_action)
             harm=sum(max(0,h[k]-85)*.12 for k in("hunger","thirst"))+max(0,-h["energy"])*.02
             harm+=max(0,fire-.1)*2.5+max(0,depth-MAX_WADING_DEPTH)*4
             if s.weather=="disease": harm+=.2*(1.5-g["resilience"])

@@ -406,6 +406,7 @@ function App() {
   const [caption, setCaption] = useState('')
   const [observation, setObservation] = useState(false)
   const [autoFocus, setAutoFocus] = useState(true)
+  const [providerStatus, setProviderStatus] = useState([])
   const [view, setView] = useState('world')
   const [historyEvents, setHistoryEvents] = useState([])
   const [historyTotal, setHistoryTotal] = useState(0)
@@ -443,6 +444,24 @@ function App() {
 
   useEffect(() => { selectedRef.current = selectedId }, [selectedId])
   useEffect(() => { autoFocusRef.current = autoFocus }, [autoFocus])
+  useEffect(() => {
+    let active = true
+    const refreshProviders = async () => {
+      try {
+        const response = await fetch(`${API}/api/providers`)
+        const data = await response.json()
+        if (response.ok && active) setProviderStatus(data.providers || [])
+      } catch {
+        if (active) setProviderStatus([])
+      }
+    }
+    refreshProviders()
+    const interval = window.setInterval(refreshProviders, 10000)
+    return () => {
+      active = false
+      window.clearInterval(interval)
+    }
+  }, [])
 
   useEffect(() => {
     if (view !== 'history') return undefined
@@ -733,6 +752,40 @@ function App() {
     setPanel('story')
     setView('world')
   }
+  const configureProvider = async provider => {
+    const apiKey = window.prompt(`Enter API key for ${provider}`)
+    if (apiKey === null) return
+    const model = window.prompt(`Model for ${provider}`, providerStatus.find(item => item.provider === provider)?.model || '')
+    if (model === null) return
+    try {
+      const response = await fetch(`${API}/api/providers/${provider}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey, model: model || null }),
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Could not configure provider')
+      setMessage(`${provider} configured`)
+      const statusResponse = await fetch(`${API}/api/providers`)
+      if (statusResponse.ok) setProviderStatus((await statusResponse.json()).providers || [])
+    } catch (error) {
+      setMessage(error.message || 'Could not configure provider')
+    }
+  }
+  const disconnectProvider = async provider => {
+    if (!window.confirm(`Disconnect ${provider}?`)) return
+    try {
+      const response = await fetch(`${API}/api/providers/${provider}`, { method: 'DELETE' })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Could not disconnect provider')
+      setProviderStatus(current => current.map(item =>
+        item.provider === provider ? { ...item, configured: false, model: null } : item
+      ))
+      setMessage(`${provider} disconnected`)
+    } catch (error) {
+      setMessage(error.message || 'Could not disconnect provider')
+    }
+  }
   const mapClick = event => {
     if (!world) return
     const bounds = event.currentTarget.getBoundingClientRect()
@@ -871,6 +924,7 @@ function App() {
                 ['people', 'People'],
                 ['generations', 'Genes'],
                 ['story', 'Story'],
+                ['providers', 'AI'],
               ].map(([id, label]) => <button key={id} className={panel === id ? 'current' : ''} onClick={() => setPanel(id)}>{label}</button>)}
             </nav>
 
@@ -917,6 +971,40 @@ function App() {
               <div className="people-panel"><h2>Living inheritance</h2><p className="muted">{world.births} births · {world.deaths} deaths</p>
                 {Object.entries(latestGenes).map(([name, value]) => <div className="gene-row" key={name}><span>{name}</span><div><i style={{ width: `${clamp(value * 100, 0, 100)}%` }} /></div><b>{Math.round(value * 100)}</b></div>)}
                 <div className="generation-note"><span>FAMILY LINE</span><p>{selected?.name || 'Select a person'} {selected?.parents.length ? `· child of ${selected.parents.join(' & ')}` : '· founder generation'}</p></div>
+              </div>
+            )}
+
+            {panel === 'providers' && (
+              <div className="provider-panel">
+                <h2>AI providers</h2>
+                <p className="muted">Providers propose decisions. The simulation engine validates every action.</p>
+                <div className="provider-list">
+                  {providerStatus.map(provider => (
+                    <section className="provider-row" key={provider.provider}>
+                      <div>
+                        <b>{provider.provider}</b>
+                        <small className={provider.configured ? 'provider-connected' : ''}>
+                          {provider.configured ? `Connected · ${provider.model || 'default model'}` : 'Not configured'}
+                        </small>
+                      </div>
+                      <span>{provider.usage.calls} calls</span>
+                      {provider.configured ? (
+                        <button onClick={() => disconnectProvider(provider.provider)}>Disconnect</button>
+                      ) : (
+                        <button onClick={() => configureProvider(provider.provider)}>Configure</button>
+                      )}
+                    </section>
+                  ))}
+                </div>
+                <div className="provider-usage">
+                  {providerStatus.map(provider => (
+                    <div key={provider.provider}>
+                      <span>{provider.provider}</span>
+                      <b>{provider.usage.input_tokens + provider.usage.output_tokens} tokens</b>
+                      <small>{Math.round(provider.usage.average_latency_ms)} ms average</small>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
 

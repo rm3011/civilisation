@@ -259,3 +259,99 @@ def test_people_cannot_walk_through_water_tiles():
     assert not w.passable(11,10)
     w.move(h,lambda position:position==(11,10))
     assert h["pos"]==[10,10]
+
+def test_action_registry_validates_capabilities_and_rejects_unknown_actions():
+    from actions import ActionSpec, ActionRegistry, ActionValidation
+
+    w=World(37)
+    h=w.humans[1]
+    registry=ActionRegistry()
+    registry.register(ActionSpec("new_action",("test",),description="Test capability"))
+    assert registry.validate(w,h,"new_action").allowed
+    assert not registry.validate(w,h,"unknown").allowed
+    assert registry.names()==("new_action",)
+
+def test_action_registry_rejects_invalid_build_and_reproduction_contexts():
+    w=World(38)
+    h=w.humans[1]
+    h["pos"]=[10,10]
+    w.terrain[10,10]=3
+    build_result=w.action_registry.validate(w,h,"build")
+    assert not build_result.allowed
+    assert "rock" in build_result.reason
+
+    w.terrain[:]=0
+    w.water[:]=0
+    h["sex"],w.humans[2]["sex"]="F","F"
+    h["age"]=w.humans[2]["age"]=25
+    h["pos"]=w.humans[2]["pos"]=[10,10]
+    reproduction_result=w.action_registry.validate(w,h,"reproduce")
+    assert not reproduction_result.allowed
+
+def test_versioned_world_save_round_trip(tmp_path):
+    from persistence import WorldPersistence
+
+    w=World(39)
+    persistence=WorldPersistence(tmp_path/"civilization.db")
+    persistence.save_world(w)
+    restored,metadata=persistence.load_world()
+    assert restored.seed==w.seed
+    assert restored.tick==w.tick
+    assert np.array_equal(restored.terrain,w.terrain)
+    assert metadata is not None
+    assert metadata[0]==2
+
+def test_provider_credentials_are_encrypted_and_never_exposed(tmp_path):
+    from ai import ProviderManager
+
+    database=tmp_path/"providers.db"
+    key_file=tmp_path/"provider.key"
+    manager=ProviderManager(database,key_file)
+    manager.configure("openai","secret-api-key","gpt-test")
+    status=manager.list_status()
+    openai_status=next(item for item in status if item["provider"]=="openai")
+    assert openai_status["configured"]
+    assert openai_status["model"]=="gpt-test"
+    assert "apiKey" not in openai_status
+    assert "secret-api-key" not in key_file.read_text()
+    assert "secret-api-key" not in database.read_bytes().decode("latin1")
+    manager.disconnect("openai")
+    assert not next(item for item in manager.list_status() if item["provider"]=="openai")["configured"]
+
+def test_provider_decision_contract_rejects_invalid_data():
+    from ai import ProviderManager
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as directory:
+        manager=ProviderManager(f"{directory}/providers.db",f"{directory}/provider.key")
+        valid=manager.validate_decision({
+            "interpretation":"Drought is reducing local water",
+            "objective":"Find water",
+            "action":"drink",
+            "reasoning":"Thirst is high",
+            "resources":[],
+            "consequences":["Thirst decreases"],
+            "confidence":0.8,
+            "memory_ids":[1],
+        })
+        assert valid.action=="drink"
+        try:
+            manager.validate_decision({"action":"drink","confidence":2})
+            assert False
+        except ValueError:
+            pass
+
+def test_physiology_tracks_sleep_temperature_infection_and_injury():
+    from physiology import apply_injury
+
+    w=World(40)
+    h=w.humans[1]
+    h["sleep_debt"]=70
+    h["injuries"]={}
+    h["infection"]=20
+    h["action"]="rest"
+    w.step()
+    assert h["sleep_debt"]<70
+    assert 30<=h["body_temp"]<=42
+    apply_injury(h,"burn",25)
+    assert h["injuries"]["burn"]["severity"]==25
